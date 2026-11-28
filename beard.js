@@ -273,91 +273,187 @@ function drawPhotoBeard(target, face, seed) {
 // Cel-shaded beard for drawn characters
 // ---------------------------------------------------------------------------
 
+// A tapered ribbon of hair along a cubic curve: filled, inked along both
+// edges (not across the root, so it grows out of the face), with a few inner
+// lines and a highlight.
+function inkLock(ctx, tone, lineWidth, curve, widthAt, rand, { lines = 2, shine = true, outline = "both" } = {}) {
+  const N = 28;
+  const centre = [], left = [], right = [];
+  for (let i = 0; i <= N; i++) centre.push(bezierPoint(curve[0], curve[1], curve[2], curve[3], i / N));
+  for (let i = 0; i <= N; i++) {
+    const a = centre[Math.max(0, i - 1)], b = centre[Math.min(N, i + 1)];
+    const len = dist(a, b) || 1;
+    const n = { x: -(b.y - a.y) / len, y: (b.x - a.x) / len };
+    const half = widthAt(i / N) / 2;
+    left.push(add(centre[i], n, half));
+    right.push(add(centre[i], n, -half));
+  }
+  const trace = (pts, move) => {
+    if (move) ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = move ? 1 : 0; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  };
+  ctx.beginPath();
+  trace(left, true);
+  trace([...right].reverse(), false);
+  ctx.closePath();
+  ctx.fillStyle = tone.base;
+  ctx.fill();
+
+  const along = (offset, from, to) => {
+    const pts = [];
+    for (let i = Math.round(from * N); i <= Math.round(to * N); i++) pts.push(lerp(left[i], right[i], 0.5 + offset));
+    return pts;
+  };
+  if (shine) {
+    // A sliver of light down one side of the lock.
+    const from = 0.1 + rand() * 0.1, to = from + 0.36 + rand() * 0.18;
+    const outer = along(-0.26, from, to), inner = along(-0.04, from, to);
+    ctx.beginPath();
+    ctx.moveTo(outer[0].x, outer[0].y);
+    const mid = outer.length >> 1;
+    ctx.quadraticCurveTo(outer[mid].x, outer[mid].y, outer[outer.length - 1].x, outer[outer.length - 1].y);
+    ctx.quadraticCurveTo(inner[mid].x, inner[mid].y, outer[0].x, outer[0].y);
+    ctx.fillStyle = tone.light;
+    ctx.fill();
+  }
+  // Strand lines inside the lock. Line-less art gets them too, as thin
+  // lighter strokes, so the beard still reads as hair.
+  const fine = lineWidth || Math.max(1, dist(centre[0], centre[N]) * 0.006);
+  ctx.strokeStyle = tone.strand || tone.light;
+  ctx.lineWidth = fine * 0.7;
+  for (let k = 0; k < lines; k++) {
+    const offset = lines === 1 ? 0.12 : -0.3 + (0.6 * (k + 0.5 + (rand() - 0.5) * 0.4)) / lines + 0.1;
+    ctx.beginPath();
+    trace(along(offset, 0.04 + rand() * 0.08, 0.5 + rand() * 0.35), true);
+    ctx.stroke();
+  }
+  // Edges of the lock: lighter where it lies over the rest of the beard,
+  // then the drawing's own ink along the outside.
+  ctx.lineWidth = fine * 0.8;
+  for (const edge of [left, right]) {
+    ctx.beginPath();
+    trace(edge, true);
+    ctx.stroke();
+  }
+  if (!lineWidth || !outline) return;
+  ctx.strokeStyle = tone.line;
+  ctx.lineWidth = lineWidth;
+  for (const edge of outline === "both" ? [left, right] : [outline < 0 ? left : right]) {
+    ctx.beginPath();
+    trace(edge.slice(Math.round(N * 0.12)), true);
+    ctx.stroke();
+  }
+}
+
+// Beard for a drawn character. It grows from the character's actual jaw
+// line: a band of hair hugging the jaw from cheek to cheek, closed in under
+// the mouth, with long locks flowing down from it and two moustache
+// whiskers. Inked with the drawing's own line weight (or none, for
+// line-less art).
 function drawAnimeBeard(ctx, face, seed) {
   const rand = mulberry32(seed);
-  const { right, down, faceW, faceH } = face;
-  const lockCount = 7;
-  const { hairline, locks, fall, across } = layout(face, rand, lockCount);
-  const tone = face.tone || { base: "#1c1b20", light: "#44434d", line: "#09090b" };
-  const lineWidth = Math.max(1.2, face.lineWidth || faceW * 0.011);
+  const { right, down, faceW, faceH, chin, jaw } = face;
+  const tone = face.tone || { base: "#1c1b20", light: "#4a4954", line: "#09090b" };
+  const lineWidth = face.lineWidth ?? Math.max(1.2, faceW * 0.011);
+  const length = face.beardLength || faceH * 1.5;
+  const hang = (p, sideways, drop) => ({ x: p.x + sideways, y: p.y + drop });
+  const taper = (u, power) => Math.max(0, 1 - u ** power);
+  const sides = face.moustacheSides || [-1, 1];
 
   ctx.save();
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
 
-  const inkShape = (trace) => {
-    ctx.beginPath();
-    trace();
-    ctx.closePath();
-    ctx.fillStyle = tone.base;
-    ctx.fill();
-    ctx.strokeStyle = tone.line;
-    ctx.lineWidth = lineWidth;
-    ctx.stroke();
-  };
-  // A tapered sliver of highlight between two points along a curve.
-  const streak = (p0, p1, p2, p3, from, to, width) => {
-    const a = bezierPoint(p0, p1, p2, p3, from);
-    const m = bezierPoint(p0, p1, p2, p3, (from + to) / 2);
-    const b = bezierPoint(p0, p1, p2, p3, to);
-    const nx = -(b.y - a.y), ny = b.x - a.x;
-    const nl = Math.hypot(nx, ny) || 1;
-    const off = { x: (nx / nl) * width, y: (ny / nl) * width };
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.quadraticCurveTo(m.x + off.x, m.y + off.y, b.x, b.y);
-    ctx.quadraticCurveTo(m.x - off.x * 0.2, m.y - off.y * 0.2, a.x, a.y);
-    ctx.fillStyle = tone.light;
-    ctx.fill();
-  };
+  // Where the beard meets the skin: from low on each cheek, in under the
+  // mouth corners and beneath the lower lip.
+  const FROM = 0.15, TO = 0.85;
+  const mouthMid = lerp(face.mouthL, face.mouthR, 0.5);
+  const lipGap = Math.max(faceH * 0.02, dist(face.lipBottom, chin));
+  const underLip = add(face.lipBottom, down, lipGap * 0.28);
+  const pad = faceW * 0.05;
+  const underL = add(add(face.mouthL, right, -pad), down, lipGap * 0.42 + dist(face.lipBottom, mouthMid) * 0.5);
+  const underR = add(add(face.mouthR, right, pad), down, lipGap * 0.42 + dist(face.lipBottom, mouthMid) * 0.5);
+  const startL = pointAlong(jaw, FROM), startR = pointAlong(jaw, TO);
+  const cheekL = lerp(lerp(startL, underL, 0.5), pointAlong(jaw, 0.25), 0.35);
+  const cheekR = lerp(lerp(startR, underR, 0.5), pointAlong(jaw, 0.75), 0.35);
+  const skinEdge = [startL, cheekL, underL, underLip, underR, cheekR, startR];
 
-  // Outer locks first so the central ones overlap them.
-  const order = locks.map((_, i) => i).sort((a, b) => Math.abs(locks[b].side) - Math.abs(locks[a].side));
+  // The band along the jaw, pushed slightly past the face outline so the
+  // outline itself is covered.
+  const outwards = (t) => {
+    const p = pointAlong(jaw, t);
+    const mid = lerp(startL, startR, 0.5);
+    const n = { x: p.x - mid.x, y: p.y - (mid.y - faceH * 0.1) };
+    const nl = Math.hypot(n.x, n.y) || 1;
+    return add(p, { x: n.x / nl, y: n.y / nl }, faceW * 0.02 + lineWidth);
+  };
+  const smooth = (pts, first) => {
+    if (first) ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const next = lerp(pts[i], pts[i + 1], 0.5);
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, next.x, next.y);
+    }
+    ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+  };
+  ctx.beginPath();
+  smooth(skinEdge, true);
+  for (let k = 0; k <= 16; k++) {
+    const p = outwards(TO + ((FROM - TO) * k) / 16);
+    ctx.lineTo(p.x, p.y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = tone.base;
+  ctx.fill();
+
+  // Locks flowing down from the band. Outer ones first and shorter, the
+  // middle one last and longest, each overlapping its neighbours.
+  const LOCKS = 5;
+  const order = [0, 4, 1, 3, 2];
+  const reachOf = [0.5, 0.78, 1, 0.78, 0.5];
   for (const i of order) {
-    const lock = locks[i];
-    const ta = Math.max(0, i / lockCount - 0.05);
-    const tb = Math.min(1, (i + 1) / lockCount + 0.05);
-    const A = pointAlong(hairline, ta);
-    const B = pointAlong(hairline, tb);
-    const half = Math.max(dist(A, B) * 0.62, faceW * 0.07);
-    const drop = faceH * 0.3;
-    const a1 = add(add(A, fall, drop), across, lock.side * faceW * 0.05);
-    const a2 = add(lock.mid, across, -half);
-    const b2 = add(lock.mid, across, half);
-    const b1 = add(add(B, fall, drop), across, lock.side * faceW * 0.05);
-    inkShape(() => {
-      ctx.moveTo(A.x, A.y);
-      ctx.bezierCurveTo(a1.x, a1.y, a2.x, a2.y, lock.tip.x, lock.tip.y);
-      ctx.bezierCurveTo(b2.x, b2.y, b1.x, b1.y, B.x, B.y);
-      for (let k = 1; k <= 8; k++) {
-        const p = pointAlong(hairline, tb + ((ta - tb) * k) / 8);
-        ctx.lineTo(p.x, p.y);
-      }
-    });
-    const M = lerp(A, B, 0.5);
-    const m1 = add(add(M, fall, drop), across, lock.side * faceW * 0.05);
-    const from = 0.22 + rand() * 0.1;
-    streak(M, m1, add(lock.mid, across, half * (rand() - 0.5) * 0.6), lock.tip, from, from + 0.3 + rand() * 0.12, half * 0.3);
+    const t = FROM + ((TO - FROM) * (i + 0.5)) / LOCKS;
+    const side = (i - 2) / 2; // -1 .. 1
+    const a = pointAlong(jaw, t - (TO - FROM) / LOCKS / 2), b = pointAlong(jaw, t + (TO - FROM) / LOCKS / 2);
+    const rootWidth = Math.max(faceW * 0.1, dist(a, b) * (i === 2 ? 1.5 : 1.25));
+    const onJaw = pointAlong(jaw, t);
+    const root = lerp(onJaw, pointAlong(skinEdge, t < 0.5 ? (t - FROM) / (TO - FROM) : (t - FROM) / (TO - FROM)), 0.45);
+    const len = length * reachOf[i] * (0.92 + rand() * 0.14);
+    const sway = faceW * (0.03 + rand() * 0.05) * (rand() < 0.5 ? -1 : 1);
+    const tipX = onJaw.x + (chin.x - onJaw.x) * 0.5 + side * faceW * 0.04;
+    const curve = [
+      root,
+      hang(onJaw, side * faceW * 0.07 + sway, len * 0.32),
+      hang({ x: onJaw.x + (tipX - onJaw.x) * 0.7, y: onJaw.y }, -sway, len * 0.68),
+      hang({ x: tipX, y: onJaw.y }, sway * 0.5, len),
+    ];
+    const widthAt = (u) => rootWidth * (1 + 0.12 * Math.sin(Math.min(1, u * 2.2) * Math.PI)) * taper(u, 1.45);
+    inkLock(ctx, tone, lineWidth, curve, widthAt, rand, { lines: i === 2 ? 3 : 2 });
   }
 
-  // Moustache: one inked whisker per side, from under the nose out past the
-  // mouth corner and down.
-  for (const dir of face.moustacheSides || [-1, 1]) {
+  // Ink the edge where beard meets skin.
+  if (lineWidth) {
+    ctx.strokeStyle = tone.line;
+    ctx.lineWidth = lineWidth * 0.8;
+    ctx.beginPath();
+    smooth(skinEdge, true);
+    ctx.stroke();
+  }
+
+  // Moustache whiskers: out along the upper lip, then long and straight down.
+  for (const dir of sides) {
     const corner = dir < 0 ? face.mouthL : face.mouthR;
-    const root = add(lerp(face.noseBase, face.lipTop, 0.55), right, dir * faceW * 0.008);
-    const out = (p, sideways, along) => add(add(p, right, dir * faceW * sideways), fall, faceH * along);
-    const tip = out(corner, 0.1, 0.5 + rand() * 0.08);
-    const o1 = out(corner, -0.02, -0.11);
-    const o2 = out(corner, 0.2, 0.12);
-    const i2 = out(corner, 0.07, 0.16);
-    const i1 = out(corner, -0.03, -0.015);
-    const rootLow = add(root, down, faceH * 0.045);
-    inkShape(() => {
-      ctx.moveTo(root.x, root.y);
-      ctx.bezierCurveTo(o1.x, o1.y, o2.x, o2.y, tip.x, tip.y);
-      ctx.bezierCurveTo(i2.x, i2.y, i1.x, i1.y, rootLow.x, rootLow.y);
-    });
-    streak(lerp(root, rootLow, 0.4), lerp(o1, i1, 0.45), lerp(o2, i2, 0.45), tip, 0.3, 0.62, faceW * 0.012);
+    const halfMouth = dist(corner, mouthMid);
+    const root = add(lerp(face.noseBase, face.lipTop, 0.6), right, dir * faceW * 0.012);
+    const len = length * (0.48 + rand() * 0.08);
+    const turnAt = add(add(corner, right, dir * faceW * 0.05), down, -faceH * 0.045);
+    const curve = [
+      root,
+      add(add(root, right, dir * (halfMouth * 0.9 + faceW * 0.03)), down, -faceH * 0.03),
+      hang(turnAt, dir * faceW * 0.08, len * 0.3),
+      hang(turnAt, dir * faceW * (0.02 + rand() * 0.04), len),
+    ];
+    const w0 = faceW * 0.05;
+    inkLock(ctx, tone, lineWidth, curve, (u) => w0 * (0.55 + 0.45 * Math.min(1, u / 0.15)) * taper(u, 1.2), rand, { lines: 0 });
   }
   ctx.restore();
 }
