@@ -6,8 +6,11 @@
 //     directly from the pixels.
 
 import { rgbToOklab, oklabToRgb, boxBlur, L_WEIGHT } from "./colour.js";
+import { scratch, context } from "./canvas.js";
 
-const ORT_URL = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/";
+// onnxruntime-web 1.16: its single-threaded build needs no shared memory,
+// which is what works reliably in Safari on iPhone.
+const ORT_URL = new URL("./vendor/ort/", import.meta.url).href;
 const FACE_MODEL = new URL("./models/anime_face.onnx", import.meta.url).href;
 const SUBJECT_MODEL = new URL("./models/u2netp.onnx", import.meta.url).href;
 const LANDMARK_MODEL = new URL("./models/anime_landmarks.onnx", import.meta.url).href;
@@ -19,14 +22,31 @@ const sessions = {};
 
 function runtime() {
   if (!runtimePromise) {
-    runtimePromise = import(ORT_URL + "ort.min.mjs").then((ort) => {
+    runtimePromise = new Promise((resolve, reject) => {
+      if (window.ort) return resolve(window.ort);
+      const script = document.createElement("script");
+      script.src = ORT_URL + "ort.min.js";
+      script.onload = () => (window.ort ? resolve(window.ort) : reject(new Error("The drawing runtime did not start.")));
+      script.onerror = () => reject(new Error("Could not load the drawing runtime."));
+      document.head.appendChild(script);
+    }).then((ort) => {
       ort.env.wasm.wasmPaths = ORT_URL;
       ort.env.wasm.numThreads = 1;
+      ort.env.wasm.proxy = false;
       return ort;
     });
     runtimePromise.catch(() => { runtimePromise = null; });
   }
   return runtimePromise;
+}
+
+// Drops the loaded drawing models to give their memory back (phones).
+export async function releaseDrawingModels() {
+  for (const url of Object.keys(sessions)) {
+    const pending = sessions[url];
+    delete sessions[url];
+    try { (await pending).release?.(); } catch { /* already gone */ }
+  }
 }
 
 async function session(url) {
@@ -39,10 +59,8 @@ async function session(url) {
 }
 
 function scaledPixels(canvas, width, height, drawW, drawH, fill) {
-  const c = document.createElement("canvas");
-  c.width = width;
-  c.height = height;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
+  const c = scratch("model-input-" + width, width, height);
+  const ctx = context(c, { willReadFrequently: true });
   ctx.fillStyle = fill;
   ctx.fillRect(0, 0, width, height);
   ctx.drawImage(canvas, 0, 0, drawW, drawH);
@@ -63,9 +81,9 @@ export async function drawnProbability(canvas, box) {
   const model = await session(STYLE_MODEL);
   const SIZE = 384;
   const side = Math.max(box.w, box.h) * 2.4;
-  const c = document.createElement("canvas");
-  c.width = c.height = SIZE;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
+  const c = scratch("model-input-" + SIZE, SIZE, SIZE);
+  const ctx = context(c, { willReadFrequently: true });
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#fff";
   ctx.fillRect(0, 0, SIZE, SIZE);
   ctx.drawImage(canvas, box.cx - side / 2, box.cy - side / 2, side, side, 0, 0, SIZE, SIZE);
@@ -88,9 +106,9 @@ async function landmarkPass(canvas, x0, y0, side, mirrored) {
   const ort = await runtime();
   const model = await session(LANDMARK_MODEL);
   const SIZE = 128;
-  const c = document.createElement("canvas");
-  c.width = c.height = SIZE;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
+  const c = scratch("model-input-" + SIZE, SIZE, SIZE);
+  const ctx = context(c, { willReadFrequently: true });
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#fff";
   ctx.fillRect(0, 0, SIZE, SIZE);
   ctx.imageSmoothingQuality = "high";
@@ -215,9 +233,9 @@ async function saliency(canvas, mask, rect) {
   const ort = await runtime();
   const model = await session(SUBJECT_MODEL);
   const SIZE = 320;
-  const c = document.createElement("canvas");
-  c.width = c.height = SIZE;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
+  const c = scratch("model-input-" + SIZE, SIZE, SIZE);
+  const ctx = context(c, { willReadFrequently: true });
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#fff";
   ctx.fillRect(0, 0, SIZE, SIZE);
   ctx.drawImage(canvas, rect.x, rect.y, rect.w, rect.h, 0, 0, SIZE, SIZE);

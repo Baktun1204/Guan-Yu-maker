@@ -4,22 +4,24 @@ import {
   FaceLandmarker,
   FaceDetector,
   PoseLandmarker,
-} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+} from "./vendor/mediapipe/vision_bundle.mjs";
 
 import { boxBlur, rgbToOklab, oklabToRgb, recolourClothes } from "./colour.js";
 import { drawBeard, dist } from "./beard.js";
-import { detectAnimeFaces, drawnProbability, faceLandmarks, subjectMask, weightedLab, analyseFace, clothesAlpha } from "./anime.js";
+import { detectAnimeFaces, drawnProbability, faceLandmarks, subjectMask, weightedLab, analyseFace, clothesAlpha, releaseDrawingModels } from "./anime.js";
+import { scratch, context, release } from "./canvas.js";
 
-const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
-const SEGMENTER_MODEL =
-  "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite";
-const FACE_MODEL =
-  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task";
+// Everything is served from this site: no third-party hosts to be blocked.
+const local = (path) => new URL(path, import.meta.url).href;
+const WASM_URL = local("./vendor/mediapipe/wasm");
+const SEGMENTER_MODEL = local("./models/photo/selfie_multiclass.tflite");
+const FACE_MODEL = local("./models/photo/face_landmarker.task");
+const FACE_BOX_MODEL = local("./models/photo/face_detector.tflite");
+const POSE_MODEL = local("./models/photo/pose_landmarker_lite.task");
 
-const FACE_BOX_MODEL =
-  "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite";
-const POSE_MODEL =
-  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task";
+// Phones have far less memory to spare than desktops.
+const SMALL_DEVICE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+  (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
 
 // Category indices of the selfie_multiclass segmentation model.
 const CLASS_BACKGROUND = 0;
@@ -28,7 +30,7 @@ const CLASS_BODY_SKIN = 2;
 const CLASS_FACE_SKIN = 3;
 const CLASS_CLOTHES = 4;
 
-const MAX_SIDE = 1280;
+const MAX_SIDE = SMALL_DEVICE ? 1024 : 1280;
 
 const $ = (id) => document.getElementById(id);
 const drop = $("drop");
@@ -52,33 +54,35 @@ function loadModels() {
   if (!modelsPromise) {
     modelsPromise = (async () => {
       const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
-      const [segmenter, faceLandmarker, faceDetector, poseLandmarker] = await Promise.all([
-        ImageSegmenter.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: SEGMENTER_MODEL, delegate: "CPU" },
-          runningMode: "IMAGE",
-          outputCategoryMask: true,
-          outputConfidenceMasks: false,
-        }),
-        FaceLandmarker.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: FACE_MODEL, delegate: "CPU" },
-          runningMode: "IMAGE",
-          numFaces: 5,
-          minFaceDetectionConfidence: 0.3,
-          minFacePresenceConfidence: 0.3,
-        }),
-        // The two below catch faces the mesh model misses: profiles and
-        // small, distant faces.
-        FaceDetector.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: FACE_BOX_MODEL, delegate: "CPU" },
-          runningMode: "IMAGE",
-          minDetectionConfidence: 0.5,
-        }),
-        PoseLandmarker.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: POSE_MODEL, delegate: "CPU" },
-          runningMode: "IMAGE",
-          numPoses: 4,
-        }),
-      ]);
+      // One after another: loading everything at once can exhaust a phone.
+      const segmenter = await ImageSegmenter.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: SEGMENTER_MODEL, delegate: "CPU" },
+        runningMode: "IMAGE",
+        outputCategoryMask: true,
+        outputConfidenceMasks: false,
+      });
+      const faceLandmarker = await FaceLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: FACE_MODEL, delegate: "CPU" },
+        runningMode: "IMAGE",
+        numFaces: 5,
+        minFaceDetectionConfidence: 0.3,
+        minFacePresenceConfidence: 0.3,
+      });
+      // The two below catch faces the mesh model misses (profiles, small or
+      // distant faces). They are helpers: the site still works without them.
+      const optional = async (create) => {
+        try { return await create(); } catch (err) { console.warn(err); return null; }
+      };
+      const faceDetector = await optional(() => FaceDetector.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: FACE_BOX_MODEL, delegate: "CPU" },
+        runningMode: "IMAGE",
+        minDetectionConfidence: 0.5,
+      }));
+      const poseLandmarker = await optional(() => PoseLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: POSE_MODEL, delegate: "CPU" },
+        runningMode: "IMAGE",
+        numPoses: 4,
+      }));
       return { segmenter, faceLandmarker, faceDetector, poseLandmarker };
     })();
     modelsPromise.catch(() => { modelsPromise = null; });
@@ -111,11 +115,9 @@ function segment(segmenter, canvas, rect = null) {
   let source = canvas;
   const area = rect || { x: 0, y: 0, w: canvas.width, h: canvas.height };
   if (rect) {
-    source = document.createElement("canvas");
     const scale = Math.min(2, 640 / Math.max(rect.w, rect.h));
-    source.width = Math.max(8, Math.round(rect.w * scale));
-    source.height = Math.max(8, Math.round(rect.h * scale));
-    source.getContext("2d").drawImage(canvas, rect.x, rect.y, rect.w, rect.h, 0, 0, source.width, source.height);
+    source = scratch("segment-crop", Math.max(8, Math.round(rect.w * scale)), Math.max(8, Math.round(rect.h * scale)));
+    context(source).drawImage(canvas, rect.x, rect.y, rect.w, rect.h, 0, 0, source.width, source.height);
   }
   const result = segmenter.segment(source);
   const mask = result.categoryMask;
@@ -287,23 +289,27 @@ function searchAreas(w, h) {
   return areas;
 }
 
-function cropOf(canvas, area) {
-  const c = document.createElement("canvas");
-  c.width = area.w;
-  c.height = area.h;
-  c.getContext("2d").drawImage(canvas, area.x, area.y, area.w, area.h, 0, 0, area.w, area.h);
-  return c;
+// The full picture plus its tiles, cut once and shared by all detectors.
+function searchSources(canvas) {
+  const W = canvas.width, H = canvas.height;
+  // Phones get the full picture and the wide-shot tiles only.
+  const areas = searchAreas(W, H).filter((area, i) => !SMALL_DEVICE || i === 0 || area.w === area.h);
+  return areas.map((area) => {
+    if (!area) return { area: { x: 0, y: 0, w: W, h: H }, source: canvas, own: false };
+    const source = document.createElement("canvas");
+    source.width = area.w;
+    source.height = area.h;
+    context(source).drawImage(canvas, area.x, area.y, area.w, area.h, 0, 0, area.w, area.h);
+    return { area, source, own: true };
+  });
 }
 
 // Runs `detect` on the full picture and on every tile. `read` turns one raw
 // detection into canvas-space points, or null to drop it; detections cut
 // off by a tile's inner edge are dropped (the neighbouring tile has them).
-function detectEverywhere(canvas, detect, read) {
-  const W = canvas.width, H = canvas.height;
+function detectEverywhere(sources, W, H, detect, read) {
   const found = [];
-  for (const area of searchAreas(W, H)) {
-    const a = area || { x: 0, y: 0, w: W, h: H };
-    const source = area ? cropOf(canvas, area) : canvas;
+  for (const { area: a, source } of sources) {
     const toCanvas = (p) => ({ ...p, x: a.x + p.x * a.w, y: a.y + p.y * a.h });
     const cut = (p) => {
       const m = Math.min(a.w, a.h) * 0.04;
@@ -319,13 +325,14 @@ function detectEverywhere(canvas, detect, read) {
 }
 
 // Keypoint sets for every face the box detector and the pose model can see.
-function sparseFaces(faceDetector, poseLandmarker, canvas) {
-  const boxes = detectEverywhere(canvas, (src) => faceDetector.detect(src).detections || [], (d, toCanvas) => {
+// Either detector may be missing (it failed to load); the other still helps.
+function sparseFaces(faceDetector, poseLandmarker, sources, W, H) {
+  const boxes = !faceDetector ? [] : detectEverywhere(sources, W, H, (src) => faceDetector.detect(src).detections || [], (d, toCanvas) => {
     if (d.keypoints.length < 4) return null;
     const k = d.keypoints.map(toCanvas);
     return { points: k.slice(0, 4), value: { eyes: midpoint(k[0], k[1]), nose: k[2], mouth: k[3], ears: k.length >= 6 ? [k[4], k[5]] : null } };
   });
-  const poses = detectEverywhere(canvas, (src) => poseLandmarker.detect(src).landmarks || [], (lm, toCanvas) => {
+  const poses = !poseLandmarker ? [] : detectEverywhere(sources, W, H, (src) => poseLandmarker.detect(src).landmarks || [], (lm, toCanvas) => {
     if ([0, 2, 5, 9, 10].some((i) => (lm[i].visibility ?? 1) < 0.6)) return null;
     const p = (i) => toCanvas(lm[i]);
     return { points: [p(0), p(2), p(5), p(9), p(10)], value: { eyes: midpoint(p(2), p(5)), nose: p(0), mouth: midpoint(p(9), p(10)), ears: [p(7), p(8)] } };
@@ -337,9 +344,8 @@ function sparseFaces(faceDetector, poseLandmarker, canvas) {
 function meshOnCrop(faceLandmarker, canvas, centre, size) {
   const side = Math.max(32, Math.round(size));
   const x0 = Math.round(centre.x - side / 2), y0 = Math.round(centre.y - side / 2);
-  const crop = document.createElement("canvas");
-  crop.width = crop.height = 512;
-  const cctx = crop.getContext("2d");
+  const crop = scratch("mesh-crop", 512, 512);
+  const cctx = context(crop);
   cctx.fillStyle = "#777";
   cctx.fillRect(0, 0, 512, 512);
   cctx.drawImage(canvas, x0, y0, side, side, 0, 0, 512, 512);
@@ -355,7 +361,8 @@ const MESH_TURN_LIMIT = 0.62;
 // Every photographic face we can find, with the best geometry available.
 function findPhotoFaces({ faceLandmarker, faceDetector, poseLandmarker }, canvas, mask) {
   const w = canvas.width, h = canvas.height;
-  const sparse = sparseFaces(faceDetector, poseLandmarker, canvas);
+  const sources = searchSources(canvas);
+  const sparse = sparseFaces(faceDetector, poseLandmarker, sources, w, h);
   const centreOf = (k) => midpoint(k.eyes, k.mouth);
   const sizeOf = (k) => dist(k.eyes, k.mouth);
   const faces = [];
@@ -369,11 +376,12 @@ function findPhotoFaces({ faceLandmarker, faceDetector, poseLandmarker }, canvas
     if (!taken(face.centre, face.reach)) faces.push(face);
   };
 
-  const meshes = detectEverywhere(canvas, (src) => faceLandmarker.detect(src).faceLandmarks || [], (lm, toCanvas) => {
+  const meshes = detectEverywhere(sources, w, h, (src) => faceLandmarker.detect(src).faceLandmarks || [], (lm, toCanvas) => {
     const points = lm.map(toCanvas);
     // Stored normalised to the whole canvas, as the mesh code expects.
     return { points: [points[234], points[454], points[10], points[152]], value: points.map((p) => ({ x: p.x / w, y: p.y / h })) };
   });
+  for (const tile of sources) if (tile.own) release(tile.source);
   for (const lm of meshes) {
     const mesh = faceFromLandmarks(lm, w, h);
     const shape = mesh.faceW / mesh.faceH;
@@ -632,38 +640,50 @@ async function guanYuify(file) {
   const photoCandidates = findPhotoFaces(models, beforeCanvas, mask);
   setStatus("Checking for drawn characters", "busy");
   await nextPaint();
-  const drawnCandidates = await detectAnimeFaces(beforeCanvas);
-
   // Each face is judged on its own: drawing or photograph. Both detectors
   // fire on both kinds of picture, so the style decides who handles it.
-  const overlaps = (box, p) => Math.abs(p.x - box.cx) < box.w * 0.6 && Math.abs(p.y - box.cy) < box.h * 0.6;
-  const drawnBoxes = [];
-  for (const box of drawnCandidates.slice(0, MAX_FACES)) {
-    if ((await drawnProbability(beforeCanvas, box)) > 0.5) drawnBoxes.push(box);
-  }
-  const photoFaces = [];
-  for (const face of photoCandidates) {
-    if (drawnBoxes.some((box) => overlaps(box, face.centre))) continue;
-    // A "photo" face in a drawing that the drawing detector did not confirm
-    // is usually a false alarm.
-    if (drawnBoxes.length && (await drawnProbability(beforeCanvas, face.box)) > 0.5) continue;
-    photoFaces.push(face);
-  }
-  photoFaces.splice(MAX_FACES);
-  const debug = (window.__guanYuDebug = { photo: photoFaces.length, drawn: drawnBoxes.length });
-
-  let drawnFaces = [], subject = null, lab = null;
-  if (drawnBoxes.length) {
-    lab = weightedLab(original, w * h);
-    subject = await subjectMask(beforeCanvas, drawnBoxes, original, lab);
-    for (const box of drawnBoxes) {
-      const marks = await faceLandmarks(beforeCanvas, box);
-      const meshPoints = meshOnCrop(models.faceLandmarker, beforeCanvas, { x: box.cx, y: box.cy }, Math.max(box.w, box.h) * 2.2);
-      const mesh = meshPoints ? faceFromLandmarks(meshPoints, w, h) : null;
-      const face = analyseFace(original, lab, w, h, subject, box, drawnBoxes.filter((o) => o !== box), marks, mesh);
-      if (face) drawnFaces.push(face);
+  // The drawing models are heavy; if this device cannot run them the photo
+  // path still does its job.
+  let photoFaces = [], drawnFaces = [], subject = null, lab = null, drawingError = null;
+  const debug = (window.__guanYuDebug = {});
+  try {
+    const drawnCandidates = await detectAnimeFaces(beforeCanvas);
+    const overlaps = (box, p) => Math.abs(p.x - box.cx) < box.w * 0.6 && Math.abs(p.y - box.cy) < box.h * 0.6;
+    const drawnBoxes = [];
+    for (const box of drawnCandidates.slice(0, MAX_FACES)) {
+      if ((await drawnProbability(beforeCanvas, box)) > 0.5) drawnBoxes.push(box);
     }
+    const kept = [];
+    for (const face of photoCandidates) {
+      if (drawnBoxes.some((box) => overlaps(box, face.centre))) continue;
+      // A "photo" face in a drawing that the drawing detector did not confirm
+      // is usually a false alarm.
+      if (drawnBoxes.length && (await drawnProbability(beforeCanvas, face.box)) > 0.5) continue;
+      kept.push(face);
+    }
+    if (drawnBoxes.length) {
+      lab = weightedLab(original, w * h);
+      subject = await subjectMask(beforeCanvas, drawnBoxes, original, lab);
+      for (const box of drawnBoxes) {
+        const marks = await faceLandmarks(beforeCanvas, box);
+        const meshPoints = meshOnCrop(models.faceLandmarker, beforeCanvas, { x: box.cx, y: box.cy }, Math.max(box.w, box.h) * 2.2);
+        const mesh = meshPoints ? faceFromLandmarks(meshPoints, w, h) : null;
+        const face = analyseFace(original, lab, w, h, subject, box, drawnBoxes.filter((o) => o !== box), marks, mesh);
+        if (face) drawnFaces.push(face);
+      }
+    }
+    photoFaces = kept;
+    debug.drawn = drawnBoxes.length;
+  } catch (err) {
+    console.warn(err);
+    drawingError = err;
+    photoFaces = [...photoCandidates];
+    drawnFaces = [];
+    subject = null;
   }
+  if (SMALL_DEVICE) await releaseDrawingModels();
+  photoFaces.splice(MAX_FACES);
+  debug.photo = photoFaces.length;
 
   if (!photoFaces.length && !drawnFaces.length) {
     const guess = faceFromMask(mask, w, h);
@@ -671,7 +691,7 @@ async function guanYuify(file) {
   }
   let subjectPixels = 0;
   for (let i = 0; i < mask.data.length; i++) if (mask.data[i] !== CLASS_BACKGROUND) subjectPixels++;
-  if (!photoFaces.length && !drawnFaces.length && subjectPixels / mask.data.length < 0.04) return { ok: false };
+  if (!photoFaces.length && !drawnFaces.length && subjectPixels / mask.data.length < 0.04) return { ok: false, drawingError };
   debug.drawnFaces = drawnFaces.length;
 
   // Clothes: each person's own main colour turns green.
@@ -710,12 +730,17 @@ async function guanYuify(file) {
     else drawBeard(ctx, face, 1800 + i * 97 + Math.round(face.faceW));
   });
 
-  return { ok: true, recoloured, bearded: faces.length };
+  return { ok: true, recoloured, bearded: faces.length, drawingError };
+}
+
+function describe(err) {
+  const text = String((err && (err.message || err.name)) || err || "unknown error");
+  return text.length > 160 ? text.slice(0, 160) + "…" : text;
 }
 
 async function handleFile(file) {
   if (busy || !file) return;
-  if (!file.type.startsWith("image/")) {
+  if (file.type && !file.type.startsWith("image/")) {
     setStatus("That file is not an image. Try a JPG, PNG or WebP.", "error");
     return;
   }
@@ -724,8 +749,11 @@ async function handleFile(file) {
   actionsEl.hidden = true;
   try {
     const outcome = await guanYuify(file);
+    const drawingNote = outcome.drawingError
+      ? ` Drawn characters could not be checked on this device (${describe(outcome.drawingError)}).`
+      : "";
     if (!outcome.ok) {
-      setStatus("No person or character found in that image. Try one where they are larger and clearly visible.", "error");
+      setStatus("No person or character found in that image. Try one where they are larger and clearly visible." + drawingNote, "error");
       return;
     }
     afterCanvas.toBlob((blob) => {
@@ -737,11 +765,12 @@ async function handleFile(file) {
     const notes = [];
     if (!outcome.recoloured) notes.push("no clothes were found to turn green");
     if (!outcome.bearded) notes.push("no face was found for the beard");
-    setStatus(notes.length ? `Done, but ${notes.join(" and ")}.` : "Done. Behold the God of War.");
+    setStatus((notes.length ? `Done, but ${notes.join(" and ")}.` : "Done. Behold the God of War.") + drawingNote);
     resultEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (err) {
     console.error(err);
-    setStatus("Something went wrong while processing that image. Check your connection and try again.", "error");
+    // The detail is shown so a failure on someone's device can be reported.
+    setStatus(`Something went wrong while processing that image. Reload the page and try again. (Detail: ${describe(err)})`, "error");
   } finally {
     busy = false;
     fileInput.value = "";

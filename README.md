@@ -51,9 +51,15 @@ detected face geometry instead of the beard.
 Any static host works. On GitHub: Settings → Pages → Deploy from a branch,
 pick the branch and the `/ (root)` folder.
 
-The first visit downloads about 75 MB of models (cached afterwards). The
-libraries and the photo models come from public CDNs; the drawing models are
-in `models/` (see `models/README.md` for sources and licences).
+The site is self-contained: the libraries (`vendor/`) and all models
+(`models/`) are served from the site itself, with no third-party hosts. A
+first visit downloads roughly 55 MB for photos and about 50 MB more the
+first time a drawing is processed (cached afterwards). See
+`models/README.md` for sources and licences.
+
+On phones the picture is processed at a slightly lower resolution and the
+drawing models are unloaded after each picture to save memory. If
+something fails, the message on the page includes the technical detail.
 
 ## Known limits
 

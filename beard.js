@@ -2,6 +2,8 @@
 // from thousands of shaded hairs, and a cel-shaded beard built from inked
 // locks for drawn characters.
 
+import { scratch, context } from "./canvas.js";
+
 export const add = (p, v, s = 1) => ({ x: p.x + v.x * s, y: p.y + v.y * s });
 export const lerp = (p, q, t) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
 export const dist = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
@@ -117,10 +119,9 @@ function drawPhotoBeard(target, face, seed) {
     return `rgba(${(dark[0] + (light[0] - dark[0]) * m) | 0}, ${(dark[1] + (light[1] - dark[1]) * m) | 0}, ${(dark[2] + (light[2] - dark[2]) * m) | 0}, ${a})`;
   };
 
-  const layer = document.createElement("canvas");
-  layer.width = target.canvas.width;
-  layer.height = target.canvas.height;
-  const ctx = layer.getContext("2d");
+  const layer = scratch("beard-layer", target.canvas.width, target.canvas.height);
+  const ctx = context(layer);
+  ctx.clearRect(0, 0, layer.width, layer.height);
   ctx.lineCap = "butt";
   ctx.lineJoin = "round";
 
