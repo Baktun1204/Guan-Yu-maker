@@ -24,6 +24,7 @@ const POSE_MODEL =
 // Category indices of the selfie_multiclass segmentation model.
 const CLASS_BACKGROUND = 0;
 const CLASS_HAIR = 1;
+const CLASS_BODY_SKIN = 2;
 const CLASS_FACE_SKIN = 3;
 const CLASS_CLOTHES = 4;
 
@@ -70,7 +71,7 @@ function loadModels() {
         FaceDetector.createFromOptions(fileset, {
           baseOptions: { modelAssetPath: FACE_BOX_MODEL, delegate: "CPU" },
           runningMode: "IMAGE",
-          minDetectionConfidence: 0.4,
+          minDetectionConfidence: 0.5,
         }),
         PoseLandmarker.createFromOptions(fileset, {
           baseOptions: { modelAssetPath: POSE_MODEL, delegate: "CPU" },
@@ -104,30 +105,52 @@ async function decodeImage(file) {
 
 // ---------- segmentation ----------
 
-function segment(segmenter, canvas) {
-  const result = segmenter.segment(canvas);
+// Segments the whole canvas, or just `rect` of it. A mask remembers which
+// part of the canvas it covers, so lookups take canvas coordinates.
+function segment(segmenter, canvas, rect = null) {
+  let source = canvas;
+  const area = rect || { x: 0, y: 0, w: canvas.width, h: canvas.height };
+  if (rect) {
+    source = document.createElement("canvas");
+    const scale = Math.min(2, 640 / Math.max(rect.w, rect.h));
+    source.width = Math.max(8, Math.round(rect.w * scale));
+    source.height = Math.max(8, Math.round(rect.h * scale));
+    source.getContext("2d").drawImage(canvas, rect.x, rect.y, rect.w, rect.h, 0, 0, source.width, source.height);
+  }
+  const result = segmenter.segment(source);
   const mask = result.categoryMask;
-  const out = {
-    data: mask.getAsUint8Array().slice(),
-    width: mask.width,
-    height: mask.height,
-  };
+  const out = { data: mask.getAsUint8Array().slice(), width: mask.width, height: mask.height, area };
   result.close?.();
   return out;
 }
 
-// Resample the category mask to canvas size as a soft 0..1 map for one class.
+// Category at a canvas position, or -1 outside the mask's area.
+function classAt(mask, x, y) {
+  const a = mask.area;
+  if (x < a.x || y < a.y || x >= a.x + a.w || y >= a.y + a.h) return -1;
+  const mx = Math.min(mask.width - 1, (((x - a.x) / a.w) * mask.width) | 0);
+  const my = Math.min(mask.height - 1, (((y - a.y) / a.h) * mask.height) | 0);
+  return mask.data[my * mask.width + mx];
+}
+
+// A soft 0..1 map, at canvas size, of where one class is.
 function classAlpha(mask, cls, w, h) {
   const alpha = new Float32Array(w * h);
-  const sx = mask.width / w;
-  const sy = mask.height / h;
-  for (let y = 0; y < h; y++) {
-    const my = Math.min(mask.height - 1, (y * sy) | 0) * mask.width;
-    for (let x = 0; x < w; x++) {
-      if (mask.data[my + Math.min(mask.width - 1, (x * sx) | 0)] === cls) alpha[y * w + x] = 1;
+  const a = mask.area;
+  const x1 = Math.min(w, a.x + a.w), y1 = Math.min(h, a.y + a.h);
+  for (let y = Math.max(0, a.y); y < y1; y++) {
+    for (let x = Math.max(0, a.x); x < x1; x++) {
+      if (classAt(mask, x, y) === cls) alpha[y * w + x] = 1;
     }
   }
   return boxBlur(alpha, w, h, Math.max(1, Math.round(Math.max(w, h) / 500)));
+}
+
+// The part of the picture one person occupies, generously.
+function personArea(face, w, h) {
+  const x0 = Math.max(0, Math.round(face.chin.x - face.faceW * 2.8)), x1 = Math.min(w, Math.round(face.chin.x + face.faceW * 2.8));
+  const y0 = Math.max(0, Math.round(face.chin.y - face.faceH * 2.2)), y1 = Math.min(h, Math.round(face.chin.y + face.faceH * 5));
+  return { x: x0, y: y0, w: Math.max(8, x1 - x0), h: Math.max(8, y1 - y0) };
 }
 
 // ---------- face geometry (photos) ----------
@@ -146,6 +169,7 @@ function faceFromLandmarks(lm, w, h) {
   const turn = Math.max(-1, Math.min(1, (((tip.x - sideL.x) * right.x + (tip.y - sideL.y) * right.y) / faceW - 0.5) * 2.4));
   return {
     turn,
+    moustacheSides: turn > 0.5 ? [-1] : turn < -0.5 ? [1] : undefined,
     keys: { eyes: midpoint(p(33), p(263)), nose: tip, mouth: midpoint(p(13), p(14)) },
     right, down, faceW,
     faceH: dist(top, chin),
@@ -168,7 +192,7 @@ function faceFromLandmarks(lm, w, h) {
 // Face geometry from a handful of keypoints (eyes, nose, mouth). Used when
 // the mesh model fails or cannot be trusted, which is mostly side-on faces,
 // so this models how the jaw and mouth foreshorten as the head turns.
-function faceFromKeypoints({ eyes, nose, mouth }) {
+function faceFromKeypoints({ eyes, nose, mouth, ears }) {
   const span = dist(eyes, mouth);
   if (!(span > 5)) return null;
   const lineDown = { x: (mouth.x - eyes.x) / span, y: (mouth.y - eyes.y) / span };
@@ -193,8 +217,22 @@ function faceFromKeypoints({ eyes, nose, mouth }) {
   // collapses into the front outline of the chin.
   const halfL = 0.85 + 0.55 * toRight - 0.75 * toLeft;
   const halfR = 0.85 + 0.55 * toLeft - 0.75 * toRight;
-  const cornerL = at(chin, -halfL, -0.62 + 0.2 * toLeft);
-  const cornerR = at(chin, halfR, -0.62 + 0.2 * toRight);
+  let cornerL = at(chin, -halfL, -0.62 + 0.2 * toLeft);
+  let cornerR = at(chin, halfR, -0.62 + 0.2 * toRight);
+  // On a side-on head the beard should start under the visible ear: use the
+  // detected ear (the one further from the nose) when it is where an ear
+  // can be.
+  let sideburn = null;
+  if (ears && Math.abs(turn) > 0.5) {
+    const ear = dist(ears[0], nose) > dist(ears[1], nose) ? ears[0] : ears[1];
+    const back = ((ear.x - chin.x) * right.x + (ear.y - chin.y) * right.y) * -Math.sign(turn) / u;
+    const up = -((ear.x - chin.x) * down.x + (ear.y - chin.y) * down.y) / u;
+    if (back > 0.9 && back < 2.6 && up > 0.5 && up < 2.2) {
+      const corner = at(ear, Math.sign(turn) * 0.12, 0.5);
+      if (turn > 0) cornerL = corner; else cornerR = corner;
+      sideburn = [at(ear, Math.sign(turn) * 0.1, 0.05), corner];
+    }
+  }
   const jaw = [];
   // Each side runs fairly level under the cheek, then curves into the chin.
   const along = (corner, t) => {
@@ -219,27 +257,80 @@ function faceFromKeypoints({ eyes, nose, mouth }) {
     spread: faceW * (1 - 0.4 * Math.abs(turn)),
     box: { cx: eyes.x - right.x * turn * 0.45 * u, cy: (eyes.y + mouth.y) / 2, w: 1.5 * u, h: 1.7 * u },
   };
-  if (turn > 0.55) face.moustacheSides = [-1];
-  if (turn < -0.55) face.moustacheSides = [1];
+  // The far whisker disappears behind the lips as the head turns.
+  if (turn > 0.4) face.moustacheSides = [-1];
+  if (turn < -0.4) face.moustacheSides = [1];
+  if (sideburn) face[turn > 0 ? "sideburnL" : "sideburnR"] = sideburn;
   return face;
 }
 
 const midpoint = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
-// Keypoint sets for every face the box detector and the pose model can see.
-function sparseFaces(faceDetector, poseLandmarker, canvas) {
-  const w = canvas.width, h = canvas.height;
-  const found = [];
-  for (const d of faceDetector.detect(canvas).detections || []) {
-    const k = d.keypoints.map((p) => ({ x: p.x * w, y: p.y * h }));
-    if (k.length >= 4) found.push({ eyes: midpoint(k[0], k[1]), nose: k[2], mouth: k[3] });
+// The detectors shrink the whole picture to a small square, so faces in
+// wide group shots or far from the camera get lost. Besides the full
+// picture, look again at overlapping square tiles of it.
+function searchAreas(w, h) {
+  const areas = [null];
+  const side = Math.min(w, h);
+  if (Math.max(w, h) / side > 1.25) {
+    const long = Math.max(w, h);
+    const count = Math.ceil((long - side) / (side * 0.5)) + 1;
+    for (let i = 0; i < count; i++) {
+      const offset = Math.round(((long - side) * i) / Math.max(1, count - 1));
+      areas.push(w > h ? { x: offset, y: 0, w: side, h: side } : { x: 0, y: offset, w: side, h: side });
+    }
   }
-  for (const lm of poseLandmarker.detect(canvas).landmarks || []) {
-    const p = (i) => ({ x: lm[i].x * w, y: lm[i].y * h });
-    if ([0, 2, 5, 9, 10].some((i) => (lm[i].visibility ?? 1) < 0.6)) continue;
-    found.push({ eyes: midpoint(p(2), p(5)), nose: p(0), mouth: midpoint(p(9), p(10)) });
+  if (side >= 480) {
+    const tw = Math.round(w * 0.6), th = Math.round(h * 0.6);
+    for (const [fx, fy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) areas.push({ x: (w - tw) * fx, y: (h - th) * fy, w: tw, h: th });
+  }
+  return areas;
+}
+
+function cropOf(canvas, area) {
+  const c = document.createElement("canvas");
+  c.width = area.w;
+  c.height = area.h;
+  c.getContext("2d").drawImage(canvas, area.x, area.y, area.w, area.h, 0, 0, area.w, area.h);
+  return c;
+}
+
+// Runs `detect` on the full picture and on every tile. `read` turns one raw
+// detection into canvas-space points, or null to drop it; detections cut
+// off by a tile's inner edge are dropped (the neighbouring tile has them).
+function detectEverywhere(canvas, detect, read) {
+  const W = canvas.width, H = canvas.height;
+  const found = [];
+  for (const area of searchAreas(W, H)) {
+    const a = area || { x: 0, y: 0, w: W, h: H };
+    const source = area ? cropOf(canvas, area) : canvas;
+    const toCanvas = (p) => ({ ...p, x: a.x + p.x * a.w, y: a.y + p.y * a.h });
+    const cut = (p) => {
+      const m = Math.min(a.w, a.h) * 0.04;
+      return (a.x > 0 && p.x < a.x + m) || (a.y > 0 && p.y < a.y + m) ||
+        (a.x + a.w < W && p.x > a.x + a.w - m) || (a.y + a.h < H && p.y > a.y + a.h - m);
+    };
+    for (const raw of detect(source)) {
+      const item = read(raw, toCanvas);
+      if (item && !item.points.some(cut)) found.push(item.value);
+    }
   }
   return found;
+}
+
+// Keypoint sets for every face the box detector and the pose model can see.
+function sparseFaces(faceDetector, poseLandmarker, canvas) {
+  const boxes = detectEverywhere(canvas, (src) => faceDetector.detect(src).detections || [], (d, toCanvas) => {
+    if (d.keypoints.length < 4) return null;
+    const k = d.keypoints.map(toCanvas);
+    return { points: k.slice(0, 4), value: { eyes: midpoint(k[0], k[1]), nose: k[2], mouth: k[3], ears: k.length >= 6 ? [k[4], k[5]] : null } };
+  });
+  const poses = detectEverywhere(canvas, (src) => poseLandmarker.detect(src).landmarks || [], (lm, toCanvas) => {
+    if ([0, 2, 5, 9, 10].some((i) => (lm[i].visibility ?? 1) < 0.6)) return null;
+    const p = (i) => toCanvas(lm[i]);
+    return { points: [p(0), p(2), p(5), p(9), p(10)], value: { eyes: midpoint(p(2), p(5)), nose: p(0), mouth: midpoint(p(9), p(10)), ears: [p(7), p(8)] } };
+  });
+  return [...boxes, ...poses];
 }
 
 // Try the mesh model again on an enlarged crop around a face it missed.
@@ -262,26 +353,36 @@ function meshOnCrop(faceLandmarker, canvas, centre, size) {
 const MESH_TURN_LIMIT = 0.62;
 
 // Every photographic face we can find, with the best geometry available.
-function findPhotoFaces({ faceLandmarker, faceDetector, poseLandmarker }, canvas) {
+function findPhotoFaces({ faceLandmarker, faceDetector, poseLandmarker }, canvas, mask) {
   const w = canvas.width, h = canvas.height;
   const sparse = sparseFaces(faceDetector, poseLandmarker, canvas);
   const centreOf = (k) => midpoint(k.eyes, k.mouth);
   const sizeOf = (k) => dist(k.eyes, k.mouth);
   const faces = [];
-  const taken = (point, reach) => faces.some((f) => dist(f.centre, point) < Math.max(f.reach, reach));
+  // Already covered by a face we have, or a much smaller "face" found on
+  // part of a bigger one (an ear, a nostril, an earring).
+  const taken = (point, reach) => faces.some((f) => dist(f.centre, point) < Math.max(f.reach, reach) ||
+    (reach < f.reach * 0.5 && dist(f.centre, point) < f.reach * 2.2));
   const push = (face, keys) => {
     face.centre = centreOf(keys);
     face.reach = sizeOf(keys) * 1.6;
     if (!taken(face.centre, face.reach)) faces.push(face);
   };
 
-  for (const lm of faceLandmarker.detect(canvas).faceLandmarks || []) {
+  const meshes = detectEverywhere(canvas, (src) => faceLandmarker.detect(src).faceLandmarks || [], (lm, toCanvas) => {
+    const points = lm.map(toCanvas);
+    // Stored normalised to the whole canvas, as the mesh code expects.
+    return { points: [points[234], points[454], points[10], points[152]], value: points.map((p) => ({ x: p.x / w, y: p.y / h })) };
+  });
+  for (const lm of meshes) {
     const mesh = faceFromLandmarks(lm, w, h);
-    // For a strongly turned head prefer keypoints from the other detectors.
-    const match = sparse.find((k) => dist(centreOf(k), centreOf(mesh.keys)) < Math.max(mesh.faceW, sizeOf(k) * 2));
+    const shape = mesh.faceW / mesh.faceH;
+    const broken = shape < 0.5 || shape > 1.25; // a collapsed mesh, typical of a profile
+    // Keypoints from the other detectors that describe this same face.
+    const match = sparse.find((k) => dist(centreOf(k), centreOf(mesh.keys)) < Math.max(sizeOf(k), sizeOf(mesh.keys)) * 0.9);
     const turned = match ? faceFromKeypoints(match) : null;
-    if (turned && Math.max(Math.abs(mesh.turn), Math.abs(turned.turn)) > MESH_TURN_LIMIT) push(turned, match);
-    else if (Math.abs(mesh.turn) > 0.9) push(faceFromKeypoints(mesh.keys) || mesh, mesh.keys);
+    if (turned && Math.abs(turned.turn) > MESH_TURN_LIMIT && (broken || Math.abs(mesh.turn) > 0.4)) push(turned, match);
+    else if (broken || Math.abs(mesh.turn) > 0.9) push(faceFromKeypoints(mesh.keys) || mesh, mesh.keys);
     else push(mesh, mesh.keys);
   }
   for (const keys of sparse) {
@@ -289,11 +390,20 @@ function findPhotoFaces({ faceLandmarker, faceDetector, poseLandmarker }, canvas
     const viaKeys = faceFromKeypoints(keys);
     if (!viaKeys) continue;
     // A small or distant face: the mesh often succeeds on an enlarged crop.
-    let face = viaKeys;
+    let face = viaKeys, confirmed = false;
     if (Math.abs(viaKeys.turn) < MESH_TURN_LIMIT) {
       const lm = meshOnCrop(faceLandmarker, canvas, centreOf(keys), sizeOf(keys) * 6);
       const mesh = lm && faceFromLandmarks(lm, w, h);
-      if (mesh && Math.abs(mesh.turn) < MESH_TURN_LIMIT && dist(centreOf(mesh.keys), centreOf(keys)) < sizeOf(keys)) face = mesh;
+      if (mesh && Math.abs(mesh.turn) < MESH_TURN_LIMIT && dist(centreOf(mesh.keys), centreOf(keys)) < sizeOf(keys)) {
+        face = mesh;
+        confirmed = true;
+      }
+    }
+    // Keypoints alone can be imagined (a hand, a pattern on a wall): unless
+    // the mesh confirmed them they must sit on what the segmenter calls a face.
+    if (!confirmed) {
+      const onFace = (p) => classAt(mask, Math.round(p.x), Math.round(p.y)) === CLASS_FACE_SKIN;
+      if (!onFace(keys.mouth) && !onFace(keys.eyes) && !onFace(midpoint(keys.eyes, keys.mouth))) continue;
     }
     push(face, keys);
   }
@@ -341,14 +451,12 @@ function faceFromMask(mask, w, h) {
 function hairTone(pixels, w, h, mask, face) {
   const lab = new Float32Array(3);
   const samples = [];
-  const sx = mask.width / w, sy = mask.height / h;
   const x0 = Math.max(0, Math.floor(face.chin.x - face.faceW * 1.4)), x1 = Math.min(w, Math.ceil(face.chin.x + face.faceW * 1.4));
   const y0 = Math.max(0, Math.floor(face.chin.y - face.faceH * 1.8)), y1 = Math.min(h, Math.ceil(face.chin.y + face.faceH * 0.6));
   const step = Math.max(1, Math.round(Math.sqrt(((x1 - x0) * (y1 - y0)) / 40000)));
   for (let y = y0; y < y1; y += step) {
-    const my = Math.min(mask.height - 1, (y * sy) | 0) * mask.width;
     for (let x = x0; x < x1; x += step) {
-      if (mask.data[my + Math.min(mask.width - 1, (x * sx) | 0)] !== CLASS_HAIR) continue;
+      if (classAt(mask, x, y) !== CLASS_HAIR) continue;
       const o = (y * w + x) * 4;
       rgbToOklab(pixels[o], pixels[o + 1], pixels[o + 2], lab);
       samples.push([lab[0], lab[1], lab[2]]);
@@ -409,6 +517,20 @@ function recolourEachPerson(ctx, w, h, faces, alphaFor, isPerson) {
     }
     front = next;
   }
+  // Anything the spreading did not reach goes to the nearest face above it.
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      if (owner[gy * gw + gx] >= 0) continue;
+      const x = gx * CELL + CELL / 2, y = gy * CELL + CELL / 2;
+      let best = 0, bestCost = Infinity;
+      for (let f = 0; f < faces.length; f++) {
+        const dx = Math.abs(x - faces[f].chin.x), dy = y - faces[f].chin.y;
+        const cost = (dx + (dy >= 0 ? dy * 0.35 : -dy * 3)) / faces[f].faceW;
+        if (cost < bestCost) { bestCost = cost; best = f; }
+      }
+      owner[gy * gw + gx] = best;
+    }
+  }
   let any = false;
   for (let f = 0; f < faces.length; f++) {
     const { alpha, options } = alphaFor(faces[f]);
@@ -426,11 +548,7 @@ function recolourEachPerson(ctx, w, h, faces, alphaFor, isPerson) {
 // it back until the chin sits on the person.
 function snapToPerson(face, mask, w, h) {
   if (!face.turn || Math.abs(face.turn) < 0.5 || !face.hangFrom) return;
-  const onPerson = (p) => {
-    const mx = Math.floor((p.x / w) * mask.width), my = Math.floor((p.y / h) * mask.height);
-    if (mx < 0 || my < 0 || mx >= mask.width || my >= mask.height) return true;
-    return mask.data[my * mask.width + mx] !== CLASS_BACKGROUND;
-  };
+  const onPerson = (p) => classAt(mask, Math.round(p.x), Math.round(p.y)) !== CLASS_BACKGROUND;
   const back = { x: -face.right.x * Math.sign(face.turn), y: -face.right.y * Math.sign(face.turn) };
   const step = face.faceW * 0.02;
   let moved = 0;
@@ -511,7 +629,7 @@ async function guanYuify(file) {
 
   const original = ctx.getImageData(0, 0, w, h).data;
   const mask = segment(segmenter, beforeCanvas);
-  const photoCandidates = findPhotoFaces(models, beforeCanvas);
+  const photoCandidates = findPhotoFaces(models, beforeCanvas, mask);
   setStatus("Checking for drawn characters", "busy");
   await nextPaint();
   const drawnCandidates = await detectAnimeFaces(beforeCanvas);
@@ -536,8 +654,8 @@ async function guanYuify(file) {
 
   let drawnFaces = [], subject = null, lab = null;
   if (drawnBoxes.length) {
-    subject = await subjectMask(beforeCanvas, drawnBoxes);
     lab = weightedLab(original, w * h);
+    subject = await subjectMask(beforeCanvas, drawnBoxes, original, lab);
     for (const box of drawnBoxes) {
       const marks = await faceLandmarks(beforeCanvas, box);
       const meshPoints = meshOnCrop(models.faceLandmarker, beforeCanvas, { x: box.cx, y: box.cy }, Math.max(box.w, box.h) * 2.2);
@@ -559,25 +677,32 @@ async function guanYuify(file) {
   // Clothes: each person's own main colour turns green.
   const faces = [...photoFaces, ...drawnFaces];
   let recoloured = false;
+  // In a group the segmenter is far more accurate on one person at a time.
+  const ownMask = (face) => {
+    if (photoFaces.length < 2) return mask;
+    if (!face.personMask) face.personMask = segment(segmenter, beforeCanvas, personArea(face, w, h));
+    return face.personMask;
+  };
+  photoFaces.forEach(ownMask);
   const photoClothes = { alpha: classAlpha(mask, CLASS_CLOTHES, w, h) };
   if (faces.length) {
     recoloured = recolourEachPerson(ctx, w, h, faces, (face) => (face.anime
       ? { alpha: clothesAlpha(lab, w, h, subject, face, drawnFaces), options: { protectInk: true } }
-      : photoClothes), (x, y) => {
+      : { alpha: classAlpha(ownMask(face), CLASS_CLOTHES, w, h) }), (x, y) => {
       if (subject && subject[y * w + x] > 0.5) return true;
-      const mx = Math.min(mask.width - 1, ((x / w) * mask.width) | 0), my = Math.min(mask.height - 1, ((y / h) * mask.height) | 0);
-      return mask.data[my * mask.width + mx] !== CLASS_BACKGROUND;
+      if (classAt(mask, x, y) > CLASS_BACKGROUND) return true;
+      return photoFaces.some((f) => f.personMask && classAt(f.personMask, x, y) > CLASS_BACKGROUND);
     });
   } else {
     recoloured = recolourClothes(ctx, w, h, photoClothes.alpha);
   }
 
   // Beards: far (small) faces first so nearer beards overlap them.
-  photoFaces.forEach((face) => snapToPerson(face, mask, w, h));
+  photoFaces.forEach((face) => snapToPerson(face, ownMask(face), w, h));
   faces.sort((a, b) => a.faceW - b.faceW);
   faces.forEach((face, i) => {
     if (!face.anime) {
-      const tone = hairTone(original, w, h, mask, face);
+      const tone = hairTone(original, w, h, ownMask(face), face);
       if (tone) face.tone = tone;
       if (face.cheekL) face.light = lightDirection(original, w, h, face);
     }

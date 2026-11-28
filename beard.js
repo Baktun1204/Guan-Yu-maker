@@ -236,7 +236,7 @@ function drawPhotoBeard(target, face, seed) {
         x: right.x * dir * Math.cos(angle) + down.x * Math.sin(angle),
         y: right.y * dir * Math.cos(angle) + down.y * Math.sin(angle),
       };
-      shortHair(root, d, faceW * (0.05 + rand() * 0.06), 0.55 + 0.4 * rand());
+      shortHair(root, d, Math.min(faceW * 0.11, dist(face.mouthL, face.mouthR) * 0.55) * (0.5 + rand() * 0.6), 0.55 + 0.4 * rand());
     }
     const tip = add(add(corner, right, dir * faceW * 0.08), fall, faceH * 0.72);
     for (let i = 0; i < 230; i++) {

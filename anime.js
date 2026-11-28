@@ -250,41 +250,42 @@ async function saliency(canvas, mask, rect) {
   }
 }
 
+// Many drawings sit on a plain backdrop. When the border of the picture is
+// one or two flat colours, everything that is not those colours is a
+// character, which is more dependable than the saliency model for groups.
+function addFlatBackgroundCutout(mask, pixels, lab, w, h) {
+  const band = Math.max(2, Math.round(Math.min(w, h) * 0.02));
+  const border = [];
+  for (let y = 0; y < h; y += 2) {
+    for (let x = 0; x < w; x += 2) {
+      if (x < band || y < band || x >= w - band || y >= h - band) border.push(y * w + x);
+    }
+  }
+  const colours = dominantColours(pixels, lab, (fn) => border.forEach(fn), 2);
+  if (!colours.length) return;
+  const isBackdrop = (i) => colours.some((c) => labDistance(lab, i, c) < 0.035);
+  let covered = 0;
+  for (const i of border) if (isBackdrop(i)) covered++;
+  if (covered < border.length * 0.8) return; // not a plain backdrop
+  for (let i = 0; i < mask.length; i++) if (!isBackdrop(i)) mask[i] = 1;
+}
+
 // Soft 0..1 mask of the characters, at canvas resolution. With several
 // characters each one is also cut out on its own, close up, because the
 // model only keeps the most prominent subject of whatever it is shown.
-export async function subjectMask(canvas, boxes = []) {
+export async function subjectMask(canvas, boxes = [], pixels = null, lab = null) {
   const w = canvas.width, h = canvas.height;
   const mask = new Float32Array(w * h);
   await saliency(canvas, mask, { x: 0, y: 0, w, h });
+  if (pixels && lab) addFlatBackgroundCutout(mask, pixels, lab, w, h);
   if (boxes.length > 1) {
     for (const box of boxes) {
-      const x0 = Math.max(0, Math.round(box.cx - box.w * 2.4)), x1 = Math.min(w, Math.round(box.cx + box.w * 2.4));
+      const x0 = Math.max(0, Math.round(box.cx - box.w * 1.7)), x1 = Math.min(w, Math.round(box.cx + box.w * 1.7));
       const y0 = Math.max(0, Math.round(box.cy - box.h * 1.3)), y1 = Math.min(h, Math.round(box.cy + box.h * 6));
       if (x1 - x0 > 16 && y1 - y0 > 16) await saliency(canvas, mask, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
     }
   }
   return mask;
-}
-
-// How much of a region is perfectly flat colour. Cel-shaded drawings score
-// high, photographs (skin texture, sensor noise) score low.
-export function flatness(pixels, w, h, box) {
-  const x0 = Math.max(0, Math.round(box.cx - box.w * 0.3)), x1 = Math.min(w - 2, Math.round(box.cx + box.w * 0.3));
-  const y0 = Math.max(0, Math.round(box.cy - box.h * 0.3)), y1 = Math.min(h - 2, Math.round(box.cy + box.h * 0.3));
-  let flat = 0, total = 0;
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const o = (y * w + x) * 4, r = o + 4, b = o + w * 4;
-      let diff = 0;
-      for (let c = 0; c < 3; c++) {
-        diff = Math.max(diff, Math.abs(pixels[o + c] - pixels[r + c]), Math.abs(pixels[o + c] - pixels[b + c]));
-      }
-      if (diff <= 2) flat++;
-      total++;
-    }
-  }
-  return total ? flat / total : 0;
 }
 
 // Whole-image OKLab with lightness pre-weighted, so plain Euclidean distance
@@ -322,7 +323,7 @@ function dominantColours(pixels, lab, visit, howMany) {
   const picked = [];
   for (const e of ranked) {
     const colour = [e[1] / e[0], e[2] / e[0], e[3] / e[0]];
-    if (picked.length && e[0] < picked[0].count * 0.12) break;
+    if (picked.length && e[0] < picked[0].count * 0.25) break;
     if (picked.every((p) => Math.hypot(p.colour[0] - colour[0], p.colour[1] - colour[1], p.colour[2] - colour[2]) > 0.05)) {
       picked.push({ colour, count: e[0] });
       if (picked.length === howMany) break;
@@ -670,10 +671,11 @@ export function analyseFace(pixels, lab, w, h, subject, box, others = [], marks 
   chinX = chin.x;
 
   // Hair: most common non-skin colour of the character above the eyes.
-  const above = region(cx - bw * 0.75, cx + bw * 0.75, cy - bh * 0.95, cy - bh * 0.12);
+  // (A narrow window, so a neighbour's hair or ribbons are not mistaken for it.)
+  const above = region(cx - bw * 0.5, cx + bw * 0.5, cy - bh * 0.9, cy - bh * 0.15);
   const hair = dominantColours(pixels, lab, (fn) => above((i) => {
     if (subject[i] > 0.5 && labDistance(lab, i, skin) > 0.08) fn(i);
-  }), 4);
+  }), 3);
 
   // Beard paint: the hair colour pushed towards black, with a lighter tone
   // for highlights and a darker one for the ink line.
@@ -723,7 +725,7 @@ export function clothesAlpha(lab, w, h, subject, face, allFaces) {
     for (let x = 0; x < w; x++) {
       const i = y * w + x;
       if (subject[i] <= 0.5) continue;
-      if (labDistance(lab, i, face.skin) < 0.04) continue;
+      if (labDistance(lab, i, face.skin) < 0.03) continue;
       let keep = true;
       for (const hair of face.hair) {
         if (labDistance(lab, i, hair) < 0.055) { keep = false; break; }
